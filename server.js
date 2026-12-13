@@ -334,6 +334,9 @@ const server = http.createServer(async (req, res) => {
     /* ---- второй фактор при входе ---- */
     if (req.method === 'POST' && p === '/api/login/2fa') {
       const b = await readBody(req);
+      const ip = req.socket.remoteAddress || '?';
+      const key = '2fa:' + ip + ':' + String(b.challenge || '');
+      if (tooMany(key)) return send(res, 429, { error: 'Слишком много попыток. Войдите заново.' });
       const ch = CHALLENGES.get(String(b.challenge || ''));
       if (!ch || ch.expires < Date.now()) return send(res, 400, { error: 'Код устарел. Войдите заново.' });
       const u = users.find(x => x.id === ch.userId);
@@ -349,8 +352,9 @@ const server = http.createServer(async (req, res) => {
         const i = (u.twoFactor.backupHashes || []).indexOf(h);
         if (i >= 0) { u.twoFactor.backupHashes.splice(i, 1); saveUsers(); ok = true; audit('backup_code_used', { userId: u.id }); }
       }
-      if (!ok) { audit('login_2fa_fail', { userId: u.id }); return send(res, 401, { error: 'Неверный код.' }); }
+      if (!ok) { failAttempt(key); audit('login_2fa_fail', { userId: u.id }); return send(res, 401, { error: 'Неверный код.' }); }
 
+      clearAttempts(key);
       CHALLENGES.delete(String(b.challenge));
       const token = newSession(u.id);
       audit('login_2fa', { userId: u.id });
