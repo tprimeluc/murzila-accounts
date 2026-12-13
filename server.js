@@ -321,9 +321,14 @@ const server = http.createServer(async (req, res) => {
 
       if (u.twoFactor && u.twoFactor.enabled) {
         const challenge = crypto.randomBytes(24).toString('hex');
-        CHALLENGES.set(challenge, { userId: u.id, expires: Date.now() + 5 * 60 * 1000 });
+        const approvalCode = String(crypto.randomInt(100000, 1000000));
+        CHALLENGES.set(challenge, {
+          userId: u.id, expires: Date.now() + 5 * 60 * 1000,
+          approvalCode, approved: false, used: false,
+          ip, at: now()
+        });
         audit('login_2fa_challenge', { userId: u.id });
-        return send(res, 200, { twoFactor: true, challenge });
+        return send(res, 200, { twoFactor: true, challenge, approvalCode, expiresIn: 300 });
       }
 
       const token = newSession(u.id);
@@ -361,6 +366,23 @@ const server = http.createServer(async (req, res) => {
       return send(res, 200, { token, user: publicUser(u) });
     }
 
+    /* ---- статус подтверждения в приложении ---- */
+    if (req.method === 'GET' && p === '/api/login/2fa/status') {
+      const chId = String(url.searchParams.get('challenge') || '');
+      const ch = CHALLENGES.get(chId);
+      if (!ch) return send(res, 200, { status: 'expired' });
+      if (ch.expires < Date.now()) { CHALLENGES.delete(chId); return send(res, 200, { status: 'expired' }); }
+      if (!ch.approved) return send(res, 200, { status: 'pending' });
+      if (ch.used) return send(res, 200, { status: 'expired' });
+      ch.used = true;
+      const uu = users.find(x => x.id === ch.userId);
+      if (!uu) return send(res, 200, { status: 'expired' });
+      const token = newSession(uu.id);
+      audit('login_2fa_approved', { userId: uu.id, ip: ch.ip });
+      CHALLENGES.delete(chId);
+      return send(res, 200, { status: 'approved', token, user: publicUser(uu) });
+    }
+
     /* ---- всё ниже требует входа ---- */
     const auth = sessionUser(req);
     if (!auth && p.startsWith('/api/')) return send(res, 401, { error: 'Нужен вход.' });
@@ -368,6 +390,35 @@ const server = http.createServer(async (req, res) => {
 
     if (req.method === 'GET' && p === '/api/me') {
       return send(res, 200, { user: publicUser(u) });
+    }
+
+    if (req.method === 'GET' && p === '/api/approvals') {
+      const list = [];
+      for (const [chId, ch] of CHALLENGES.entries()) {
+        if (ch.userId !== u.id || ch.expires < Date.now()) continue;
+        list.push({ challenge: chId, code: ch.approvalCode, at: ch.at, ip: ch.ip, approved: !!ch.approved });
+      }
+      return send(res, 200, { approvals: list });
+    }
+
+    if (req.method === 'POST' && p.startsWith('/api/approvals/')) {
+      const parts = p.split('/');
+      const chId = parts[3] || '';
+      const action = parts[4] || '';
+      const ch = CHALLENGES.get(chId);
+      if (!ch || ch.userId !== u.id || ch.expires < Date.now())
+        return send(res, 404, { error: 'Запрос не найден или устарел.' });
+      if (action === 'approve') {
+        ch.approved = true;
+        audit('approval_confirm', { userId: u.id, challenge: chId });
+        return send(res, 200, { ok: true });
+      }
+      if (action === 'deny') {
+        CHALLENGES.delete(chId);
+        audit('approval_deny', { userId: u.id, challenge: chId });
+        return send(res, 200, { ok: true });
+      }
+      return send(res, 400, { error: 'Неизвестное действие.' });
     }
 
     if (req.method === 'POST' && p === '/api/logout') {
